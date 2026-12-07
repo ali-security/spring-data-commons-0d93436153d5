@@ -31,10 +31,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.MutablePropertyValues;
 import org.springframework.beans.NotWritablePropertyException;
 import org.springframework.beans.PropertyValues;
+import org.springframework.data.util.Lazy;
+import org.springframework.data.util.TypeInformation;
 import org.springframework.expression.spel.SpelEvaluationException;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.format.annotation.DateTimeFormat.ISO;
 import org.springframework.format.support.DefaultFormattingConversionService;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * Unit tests for {@link MapDataBinder}.
@@ -116,6 +119,76 @@ class MapDataBinderUnitTests {
 		assertThatExceptionOfType(NotWritablePropertyException.class) //
 				.isThrownBy(() -> accessor.setPropertyValue("fooBar[T(java.lang.String)]", null)) //
 				.withCauseInstanceOf(SpelEvaluationException.class);
+	}
+
+	@Test // GH-3495
+	void acceptsValuesWithinConfiguredMaxCollectionSize() {
+
+		MapDataBinder dataBinder = new MapDataBinder(Bar.class, new DefaultFormattingConversionService());
+		dataBinder.setAutoGrowCollectionLimit(300);
+		var accessor = dataBinder.getPropertyAccessor();
+
+		accessor.setPropertyValue("fooBar[299]", "Spring");
+
+		assertThat((Collection<?>) dataBinder.getTarget().get("fooBar")).hasSize(300);
+	}
+
+	@Test // GH-3495
+	void rejectsValuesBeyondConfiguredMaxCollectionSize() {
+
+		var accessor = new MapDataBinder(Bar.class, new DefaultFormattingConversionService())
+			.getPropertyAccessor();
+
+		assertThatNoException().isThrownBy(() -> accessor.setPropertyValue("fooBar[299]", "Spring"));
+
+		assertThatExceptionOfType(NotWritablePropertyException.class) //
+			.isThrownBy(() -> accessor.setPropertyValue("fooBar[2000]", "Spring")) //
+			.withCauseInstanceOf(SpelEvaluationException.class);
+	}
+
+	@Test // GH-3495
+	void doesNotGrowCollectionBeyondDefaultLimitOnBinding() {
+
+		var values = new MutablePropertyValues();
+		values.add("bar.fooBar[100000]", "Spring");
+
+		assertThat(bind(values)).isEqualTo(singletonMap("bar", singletonMap("fooBar", emptyList())));
+	}
+
+	@Test // GH-3495
+	void rejectsExpressionContainingAssignment() {
+
+		var binder = new MapDataBinder(Bar.class, new DefaultFormattingConversionService());
+		var accessor = binder.getPropertyAccessor();
+
+		assertThatExceptionOfType(NotWritablePropertyException.class) //
+				.isThrownBy(() -> accessor.setPropertyValue("fooBar[foo='bar']", "Spring")) //
+				.withCauseInstanceOf(SpelEvaluationException.class);
+
+		assertThatExceptionOfType(NotWritablePropertyException.class) //
+				.isThrownBy(() -> accessor.setPropertyValue("fooBar[#index=0]", "Spring")) //
+				.withCauseInstanceOf(SpelEvaluationException.class);
+
+		assertThat(binder.getTarget()).doesNotContainKey("foo");
+	}
+
+	@Test // GH-3492
+	@SuppressWarnings("unchecked")
+	void doesNotRetainUnknownPropertyNamesOnBinding() {
+
+		var values = new MutablePropertyValues();
+
+		for (var i = 0; i < 100; i++) {
+			values.add("unknown" + i, "value");
+		}
+
+		assertThat(bind(values)).isEmpty();
+
+		var fields = (Lazy<Map<String, ?>>) ReflectionTestUtils.getField(TypeInformation.of(Root.class), "fields");
+
+		assertThat(fields.get()).containsKeys("foo", "bar") //
+				.doesNotContainKey("unknown0") //
+				.doesNotContainKey("unknown99");
 	}
 
 	private static Map<String, Object> bind(PropertyValues values) {

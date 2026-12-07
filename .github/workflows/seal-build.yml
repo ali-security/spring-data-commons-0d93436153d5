@@ -1,0 +1,89 @@
+# Build and test spring-data-commons on the fork.
+# Upstream builds and tests on Jenkins only (see Jenkinsfile); this workflow mirrors
+# its "test: baseline (main)" (Java 17) and "test: baseline (next)" (Java 21) stages:
+#   ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U
+# The Gradle Enterprise build cache / build scans (.mvn/extensions.xml) are switched
+# off so every test goal really executes instead of being restored from ge.spring.io.
+
+name: Seal Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    name: Build and test (Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '17', '21' ]
+    env:
+      GE_FLAGS: -Dgradle.scan.disabled=true -Dgradle.cache.local.enabled=false -Dgradle.cache.remote.enabled=false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml $GE_FLAGS clean dependency:list verify -Dsort -B -U -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml $GE_FLAGS clean dependency:list verify -Dsort -B -U
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re, subprocess, xml.etree.ElementTree as ET
+          java = subprocess.run(['java', '-version'], capture_output=True, text=True).stderr.splitlines()[0]
+          def assumption(classname):
+              # Surefire drops empty assumption messages; quote the test's own assume* statement(s).
+              path = os.path.join('src/test/java', classname.split('$')[0].replace('.', '/') + '.java')
+              if not os.path.exists(path):
+                  return None
+              src = open(path, encoding='utf-8').read()
+              stmts = [' '.join(m.split()) for m in re.findall(r'assume\w*\([^;]*;', src)]
+              return ' | '.join(dict.fromkeys(stmts)) or None
+          total = failures = errors = skipped = 0
+          skips = {}
+          for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+              root = ET.parse(f).getroot()
+              suites = [root] if root.tag == 'testsuite' else root.findall('testsuite')
+              for s in suites:
+                  total += int(s.get('tests', 0)); failures += int(s.get('failures', 0))
+                  errors += int(s.get('errors', 0)); skipped += int(s.get('skipped', 0))
+                  for tc in s.findall('testcase'):
+                      sk = tc.find('skipped')
+                      if sk is not None:
+                          reason = (sk.get('message') or '').strip()
+                          if not reason or reason.endswith('AssumptionViolatedException:'):
+                              stmt = assumption(tc.get('classname'))
+                              reason = f"JUnit assumption not met on {java}: {stmt}" if stmt else (reason or 'no reason given')
+                          reason = reason.splitlines()[0][:300]
+                          skips.setdefault(reason, []).append(f"{tc.get('classname')}.{tc.get('name')}")
+          print('=== Skipped tests (grouped by reason) ===')
+          for reason, tests in skips.items():
+              print(f"SKIPPED x{len(tests)} [{reason}]: {', '.join(tests)}"[:1500])
+          print(f"=== Surefire summary: Tests run: {total}, Passed: {total - failures - errors - skipped}, Failures: {failures}, Errors: {errors}, Skipped: {skipped} ===")
+          EOF
+
+      - name: Upload jar
+        if: matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-commons-jar
+          path: target/spring-data-commons-3.3.1.jar
+          if-no-files-found: error
